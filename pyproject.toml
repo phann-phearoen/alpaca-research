@@ -1,0 +1,54 @@
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "alpaca-research"
+version = "0.1.0"
+description = "Paper-only algorithmic trading foundation, without a strategy"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "alpaca-py==0.45.0",
+    "pydantic==2.14.4",
+    "pydantic-settings==2.16.4",
+    "structlog==26.1.0",
+    "pyarrow==26.0.1",
+    "pandas==3.1.2",
+    "pandas-market-calendars==5.7.1",
+    "requests==2.34.2",
+]
+
+[project.scripts]
+alpaca-research = "alpaca_research.cli:main"
+
+[dependency-groups]
+dev = [
+    "ruff==0.17.7",
+    "pytest==9.2.0",
+    "mypy==2.4.1",
+    "pre-commit==4.7.0",
+    "pandas-stubs==3.1.2.261202",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/alpaca_research"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["src", "tests"]
+
+[[tool.mypy.overrides]]
+module = ["pyarrow", "pyarrow.*", "pandas_market_calendars", "pandas_market_calendars.*"]
+ignore_missing_imports = true
