@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import uuid4
@@ -7,6 +8,7 @@ from alpaca_research.brokers.base import (
     check_idempotency,
     validate_long_only_sell,
 )
+from alpaca_research.data.bars import Adjustment, DailyBar
 from alpaca_research.models import AccountInfo, Fill, Order, Position, Side
 from alpaca_research.persistence import Store
 
@@ -71,6 +73,9 @@ class SimulatedBroker:
         self._store.save_order(canceled)
         self._orders[order.client_order_id] = canceled
 
+    def get_order(self, order_id: str) -> Order:
+        return self._find_order(order_id)
+
     def get_open_orders(self) -> list[Order]:
         return [order for order in self._orders.values() if order.status == "accepted"]
 
@@ -127,3 +132,22 @@ class SimulatedBroker:
         else:
             self._positions[order.symbol] = position
         return fill
+
+
+class StaticMarketData:
+    """Serves canned daily bars, filtered to the requested window, for tests and dry runs."""
+
+    def __init__(self, bars: dict[Adjustment, list[DailyBar]]) -> None:
+        self._bars = bars
+
+    def get_daily_bars(
+        self, symbols: Sequence[str], start: datetime, end: datetime, adjustment: Adjustment
+    ) -> dict[str, list[DailyBar]]:
+        return {
+            symbol: [
+                bar
+                for bar in self._bars.get(adjustment, [])
+                if bar.symbol == symbol and start <= bar.timestamp <= end
+            ]
+            for symbol in symbols
+        }

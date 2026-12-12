@@ -1,10 +1,14 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import MagicMock, Mock, create_autospec
 from uuid import UUID
 
 import pytest
 from alpaca.common.exceptions import APIError
+from alpaca.data.enums import Adjustment as AlpacaAdjustment
+from alpaca.data.enums import DataFeed
+from alpaca.data.historical import StockHistoricalDataClient
+from alpaca.data.models import BarSet
 from alpaca.trading.client import TradingClient
 from alpaca.trading.enums import OrderSide, QueryOrderStatus, TimeInForce
 from alpaca.trading.models import Order as AlpacaOrder
@@ -14,9 +18,10 @@ from pydantic import SecretStr
 from requests import HTTPError, Response
 from requests.exceptions import Timeout
 
-from alpaca_research.brokers import alpaca_paper
+from alpaca_research.brokers import alpaca_data, alpaca_paper
 from alpaca_research.brokers.base import BrokerError, IdempotencyConflictError
 from alpaca_research.config import LiveTradingDisabledError, Settings
+from alpaca_research.data.bars import Adjustment, DailyBar
 from alpaca_research.models import Order, Side
 from alpaca_research.persistence import Store
 
@@ -289,3 +294,80 @@ def test_operation_guard_runs_before_order_sdk_call(
         broker.cancel_order(str(ORDER_ID))
     client.submit_order.assert_not_called()
     client.cancel_order_by_id.assert_not_called()
+
+
+def test_get_order_uses_order_id_lookup(
+    adapter: tuple[alpaca_paper.AlpacaPaperBroker, MagicMock],
+) -> None:
+    broker, client = adapter
+    client.get_order_by_id.return_value = sdk_order(
+        status="filled", filled_qty="10", filled_avg_price="745.80"
+    )
+    order = broker.get_order(str(ORDER_ID))
+    client.get_order_by_id.assert_called_once_with(str(ORDER_ID))
+    assert (order.status, order.filled_qty, order.filled_avg_price, order.updated_at) == (
+        "filled",
+        Decimal("10"),
+        Decimal("745.80"),
+        NOW,
+    )
+
+
+def test_daily_bars_request_and_normalization(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = create_autospec(StockHistoricalDataClient, instance=True)
+    client.get_stock_bars.return_value = BarSet(
+        {
+            "SPY": [
+                {
+                    "t": "2026-12-01T05:00:00Z",
+                    "o": 745.0,
+                    "h": 747.5,
+                    "l": 744.1,
+                    "c": 745.76,
+                    "v": 50768534.0,
+                    "n": 1,
+                    "vw": 745.5,
+                }
+            ]
+        }
+    )
+    constructor = Mock(return_value=client)
+    monkeypatch.setattr(alpaca_data, "StockHistoricalDataClient", constructor)
+    settings = Settings(
+        paper_api_key=SecretStr("test-paper-key"), paper_secret_key=SecretStr("test-paper-secret")
+    )
+    source = alpaca_data.AlpacaDailyBars(settings)
+    constructor.assert_called_once_with("test-paper-key", "test-paper-secret", raw_data=False)
+    start = datetime(2016, 1, 1, tzinfo=UTC)
+    future = datetime.now(UTC) + timedelta(days=1)
+    bars = source.get_daily_bars(["SPY", "QQQ"], start, future, Adjustment.SPLIT_DIVIDEND)
+    request = client.get_stock_bars.call_args.args[0]
+    assert request.symbol_or_symbols == ["SPY", "QQQ"]
+    assert request.adjustment == AlpacaAdjustment.ALL
+    assert request.feed == DataFeed.SIP
+    assert str(request.timeframe) == "1Day"
+    # The SDK stores request times as naive UTC.
+    assert request.end.replace(tzinfo=UTC) <= datetime.now(UTC) - timedelta(minutes=16)
+    assert bars == {
+        "SPY": [
+            DailyBar(
+                symbol="SPY",
+                timestamp=datetime(2026, 12, 1, 5, tzinfo=UTC),
+                open=Decimal("745.0"),
+                high=Decimal("747.5"),
+                low=Decimal("744.1"),
+                close=Decimal("745.76"),
+                volume=Decimal("50768534.0"),
+            )
+        ],
+        "QQQ": [],
+    }
+
+
+def test_data_adapter_is_blocked_in_live_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    constructor = Mock()
+    monkeypatch.setattr(alpaca_data, "StockHistoricalDataClient", constructor)
+    settings = Settings(trading_mode="live", allow_live_trading=True)
+    with pytest.raises(LiveTradingDisabledError):
+        alpaca_data.AlpacaDailyBars(settings)
+    constructor.assert_not_called()

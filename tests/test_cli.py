@@ -1,14 +1,17 @@
 import ast
 import json
 import logging
+from datetime import date
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 
 from alpaca_research import cli
+from alpaca_research.alerts import LogAlertHook
 from alpaca_research.brokers.base import BrokerError
 from alpaca_research.logging import configure_logging
+from alpaca_research.run import RunResult
 
 
 def test_simulated_cli_prints_explicit_account_and_positions(
@@ -89,11 +92,81 @@ def test_http_debug_logging_is_disabled(capsys: pytest.CaptureFixture[str]) -> N
 
 def test_broker_sdk_imports_stay_inside_adapter() -> None:
     root = Path(cli.__file__).parent
+    adapters = {root / "brokers" / "alpaca_paper.py", root / "brokers" / "alpaca_data.py"}
     for path in root.rglob("*.py"):
-        if path == root / "brokers" / "alpaca_paper.py":
+        if path in adapters:
             continue
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if isinstance(node, ast.Import):
                 assert all(alias.name.split(".")[0] != "alpaca" for alias in node.names), path
             elif isinstance(node, ast.ImportFrom):
                 assert (node.module or "").split(".")[0] != "alpaca", path
+
+
+def paper_and_telegram_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PAPER_API_KEY", "test-paper-key")
+    monkeypatch.setenv("PAPER_SECRET_KEY", "test-paper-secret")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test-telegram-token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "12345")
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"BROKER": "simulated", "TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "1"},
+        {"PAPER_API_KEY": "k", "PAPER_SECRET_KEY": "s"},
+    ],
+)
+def test_run_daily_setup_requires_alpaca_and_telegram(
+    env: dict[str, str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    factory = Mock()
+    monkeypatch.setattr(cli, "create_broker", factory)
+    assert cli.main(["run-daily"]) == 1
+    factory.assert_not_called()
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "Daily run setup failed" in output.err
+
+
+def test_run_daily_failure_sends_alert_without_exception_text(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    paper_and_telegram_env(monkeypatch)
+    hook = Mock()
+    telegram = Mock(return_value=hook)
+    monkeypatch.setattr(cli, "TelegramAlertHook", telegram)
+    monkeypatch.setattr(cli, "create_broker", Mock())
+    monkeypatch.setattr(cli, "create_market_data", Mock())
+    monkeypatch.setattr(cli, "run_daily", Mock(side_effect=BrokerError("test-paper-secret")))
+    assert cli.main(["run-daily"]) == 1
+    hook.send.assert_called_once_with("Paper run FAILED: BrokerError. Check the logs.")
+    telegram.assert_called_once_with("test-telegram-token", "12345")
+    assert "test-paper-secret" not in capsys.readouterr().err
+
+
+def test_run_daily_dry_run_logs_alerts_instead_of_telegram(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("PAPER_API_KEY", "test-paper-key")
+    monkeypatch.setenv("PAPER_SECRET_KEY", "test-paper-secret")
+    monkeypatch.setattr(cli, "create_broker", Mock())
+    monkeypatch.setattr(cli, "create_market_data", Mock())
+    run = Mock(return_value=RunResult(status="not_trading_day", session_date=date(2026, 12, 5)))
+    monkeypatch.setattr(cli, "run_daily", run)
+    assert cli.main(["run-daily", "--dry-run"]) == 0
+    assert isinstance(run.call_args.kwargs["alerts"], LogAlertHook)
+    assert run.call_args.kwargs["dry_run"] is True
+    assert json.loads(capsys.readouterr().out) == {
+        "status": "not_trading_day",
+        "session_date": "2026-12-05",
+        "summary": "",
+    }
+
+
+def test_dry_run_flag_only_applies_to_run_daily() -> None:
+    with pytest.raises(SystemExit) as error:
+        cli.main(["account", "--dry-run"])
+    assert error.value.code == 2

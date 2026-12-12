@@ -1,11 +1,11 @@
 import sqlite3
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from types import TracebackType
 from typing import Self
 
 from alpaca_research.brokers.base import IdempotencyConflictError, check_idempotency
-from alpaca_research.models import Fill, Order, utc_timestamp
+from alpaca_research.models import Fill, MonthlyDecision, Order, utc_timestamp
 
 
 class Store:
@@ -30,6 +30,15 @@ class Store:
                 id INTEGER PRIMARY KEY,
                 timestamp TEXT NOT NULL,
                 message TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS monthly_decisions (
+                month TEXT PRIMARY KEY,
+                payload TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS runs (
+                session_date TEXT PRIMARY KEY,
+                completed_at TEXT NOT NULL,
+                summary TEXT NOT NULL
             );
         """)
 
@@ -141,3 +150,34 @@ class Store:
             "SELECT id, timestamp, message FROM decision_logs ORDER BY id"
         ).fetchall()
         return [(row[0], utc_timestamp(datetime.fromisoformat(row[1])), row[2]) for row in rows]
+
+    def get_decision(self, month: str) -> MonthlyDecision | None:
+        row = self._connection.execute(
+            "SELECT payload FROM monthly_decisions WHERE month = ?", (month,)
+        ).fetchone()
+        return None if row is None else MonthlyDecision.model_validate_json(row[0])
+
+    def save_decision(self, decision: MonthlyDecision) -> None:
+        with self._connection:
+            existing = self.get_decision(decision.month)
+            if existing is not None:
+                if existing != decision:
+                    raise IdempotencyConflictError("A different decision exists for this month")
+                return
+            self._connection.execute(
+                "INSERT INTO monthly_decisions VALUES (?, ?)",
+                (decision.month, decision.model_dump_json()),
+            )
+
+    def has_completed_run(self, session_date: date) -> bool:
+        row = self._connection.execute(
+            "SELECT 1 FROM runs WHERE session_date = ?", (session_date.isoformat(),)
+        ).fetchone()
+        return row is not None
+
+    def record_run(self, session_date: date, completed_at: datetime, summary: str) -> None:
+        with self._connection:
+            self._connection.execute(
+                "INSERT INTO runs VALUES (?, ?, ?)",
+                (session_date.isoformat(), utc_timestamp(completed_at).isoformat(), summary),
+            )

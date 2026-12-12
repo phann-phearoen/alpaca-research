@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import StrEnum
 from typing import Annotated, Self
@@ -38,8 +38,9 @@ class Order(Model):
     filled_qty: NonnegativeDecimal = Decimal("0")
     filled_avg_price: NonnegativeDecimal | None = None
     submitted_at: datetime | None = None
+    updated_at: datetime | None = None
 
-    @field_validator("submitted_at")
+    @field_validator("submitted_at", "updated_at")
     @classmethod
     def validate_timestamp(cls, value: datetime | None) -> datetime | None:
         return None if value is None else utc_timestamp(value)
@@ -66,6 +67,7 @@ class Order(Model):
             or self.filled_qty != 0
             or self.filled_avg_price is not None
             or self.submitted_at is not None
+            or self.updated_at is not None
         ):
             raise ValueError("Submit a new, unfilled order without a broker ID or timestamp")
 
@@ -100,3 +102,25 @@ class AccountInfo(Model):
     equity: FiniteDecimal
     buying_power: FiniteDecimal
     status: str
+
+
+class MonthlyDecision(Model):
+    month: str = Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
+    session_date: date
+    symbol: Symbol
+    price: PositiveDecimal
+    equity: FiniteDecimal
+    cash: FiniteDecimal
+    held_qty: NonnegativeDecimal
+    buy_qty: NonnegativeDecimal
+    client_order_id: str | None
+
+    @model_validator(mode="after")
+    def validate_order_reference(self) -> Self:
+        if self.month != f"{self.session_date:%Y-%m}":
+            raise ValueError("Decision month does not match session date")
+        if self.buy_qty != self.buy_qty.to_integral_value():
+            raise ValueError("Decisions use whole shares")
+        if (self.buy_qty > 0) != (self.client_order_id is not None):
+            raise ValueError("Only decisions that buy shares reference an order")
+        return self

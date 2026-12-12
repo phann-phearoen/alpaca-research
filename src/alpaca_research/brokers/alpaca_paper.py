@@ -56,6 +56,7 @@ def normalize_order(order: AlpacaOrder) -> Order:
             None if order.filled_avg_price is None else Decimal(str(order.filled_avg_price))
         ),
         submitted_at=order.submitted_at,
+        updated_at=order.updated_at,
     )
 
 
@@ -179,3 +180,11 @@ class AlpacaPaperBroker:
         self._settings.require_paper()
         with api_errors():
             self._client.cancel_order_by_id(order_id)
+
+    def get_order(self, order_id: str) -> Order:
+        self._settings.require_paper()
+        with api_errors():
+            order = self._client.get_order_by_id(order_id)
+        if not isinstance(order, AlpacaOrder):
+            raise BrokerError("Expected a typed Alpaca order response")
+        return normalize_order(order)

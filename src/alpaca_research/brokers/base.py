@@ -1,5 +1,8 @@
+from collections.abc import Sequence
+from datetime import datetime
 from typing import Protocol
 
+from alpaca_research.data.bars import Adjustment, DailyBar
 from alpaca_research.models import AccountInfo, Order, Position, Side
 
 
@@ -21,6 +24,14 @@ class Broker(Protocol):
     def cancel_order(self, order_id: str) -> None: ...
 
     def get_open_orders(self) -> list[Order]: ...
+
+    def get_order(self, order_id: str) -> Order: ...
+
+
+class MarketData(Protocol):
+    def get_daily_bars(
+        self, symbols: Sequence[str], start: datetime, end: datetime, adjustment: Adjustment
+    ) -> dict[str, list[DailyBar]]: ...
 
 
 def check_idempotency(existing: Order, requested: Order) -> None:

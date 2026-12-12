@@ -1,7 +1,8 @@
 # Alpaca Research
 
-Python 3.12 / uv foundation for paper trading. **No strategy, scheduler, live
-adapter, data downloader, or order CLI is implemented.**
+Python 3.12 / uv paper-trading system. Milestone 2 runs a deliberately simple
+baseline (buy and hold SPY with monthly top-ups) unattended on an Alpaca paper
+account. **There is no live adapter and no manual order command.**
 
 ## Quick start
 
@@ -28,6 +29,42 @@ Structured JSON logs go to stderr, with UTC timestamps. Failure exits with statu
 not exception text, HTTP bodies, credentials, or settings dumps. SDK HTTP debug
 logging is disabled, including at application DEBUG level.
 
+## Daily run (baseline strategy)
+
+```sh
+uv run alpaca-research run-daily --dry-run   # plan only; alerts go to the log
+uv run alpaca-research run-daily             # requires Telegram settings
+```
+
+Each run, scheduled after the close:
+
+1. Exits early on NYSE non-trading days and until 20 minutes after that day's
+   actual close (early closes included). The 20 minutes covers the free
+   plan's 15-minute SIP delay. Exits if the session already has a completed run.
+2. Refreshes the full daily history (from `HISTORY_START`) for every symbol in
+   `ETF_SYMBOLS` into the raw and split/dividend-adjusted Parquet stores. Fails
+   if today's bar for `TRADED_SYMBOL` is not available yet.
+3. Reconciles stored orders with the broker and records new fills.
+4. Once per month (the first completed run in the month), decides a top-up:
+   `floor(min(equity x (1 - CASH_BUFFER_PCT/100) - holdings value, cash) / close)`
+   whole shares at the last **raw** close. It never sells. The decision is
+   saved before submission, so a restart reuses it instead of recalculating.
+   Open orders in the traded symbol defer the decision to a later run.
+5. Submits the decision as a DAY market order with the fixed client ID
+   `bh-YYYY-MM-SYMBOL-buy`. Submitted after the close, it is queued for the
+   next session. A **cash guard** refuses any buy whose cost at the last close
+   exceeds cash, so margin buying power is never relied on.
+6. Records the run and sends a summary (close, equity, cash, decisions, fills,
+   and `ATTENTION` lines for rejected/canceled/expired orders, deferred
+   decisions or negative cash).
+
+Any failure exits with status 1 and sends `Paper run FAILED: <ErrorType>`.
+Exception text is never logged or sent. A failed alert is logged and never
+stops the run. A missed month's decision is made on the next successful run.
+
+`--dry-run` still refreshes market data and records fills, but does not save
+the decision, submit orders, or mark the day complete. Its summary is logged.
+
 ## Safety and configuration
 
 - `TRADING_MODE=paper` is the default. Selecting `live` first requires explicit
@@ -45,15 +82,22 @@ logging is disabled, including at application DEBUG level.
   `ETF_SYMBOLS=["SPY","QQQ","IWM"]`, and `LOG_LEVEL=INFO` are defaults.
   ETF symbols are an explicit, user-maintained US ETF universe; storage does
   not independently classify securities.
+- `TRADED_SYMBOL=SPY` must be in `ETF_SYMBOLS`. `CASH_BUFFER_PCT=5` keeps 5% of
+  equity as cash to absorb the overnight move between deciding and filling.
+  `HISTORY_START=2016-01-01` is the earliest year Alpaca serves.
+- `TELEGRAM_BOT_TOKEN` (secret) and `TELEGRAM_CHAT_ID` are required for
+  `run-daily`. Setup fails before any broker work if they are missing.
+  `run-daily` only runs with `BROKER=alpaca`.
 - Future live support requires a new adapter, deliberate opt-in, separate
   persistence, and a separate readiness review. It cannot be enabled merely
   by supplying credentials.
 
 ## Broker boundary and orders
 
-Core types and the `Broker` protocol do not import any broker SDK. All
-`alpaca-py` imports are confined to `brokers/alpaca_paper.py`. An IBKR adapter can
-later implement the same five methods without changing core models.
+Core types and the `Broker` and `MarketData` protocols do not import any broker
+SDK. All `alpaca-py` imports are confined to `brokers/alpaca_paper.py` (trading)
+and `brokers/alpaca_data.py` (daily bars); a test enforces this. An IBKR adapter
+can later implement the same six `Broker` methods without changing core models.
 
 New orders are long-only, whole-share, market/day orders with caller-supplied
 client IDs (1-48 letters, digits, underscores or hyphens). Quantity is positive
@@ -84,11 +128,15 @@ store and does not replay portfolio state after restart.
 
 ## Persistence and data
 
-`Store` creates minimal SQLite tables for orders, fills, and decision logs.
-Orders use a unique client ID; fills use a unique fill ID and an order foreign
-key. Simulator fills and order updates are committed in one transaction.
-Alpaca order submissions are recorded; fill streaming/reconciliation comes
-later. No decision engine runs yet.
+`Store` creates minimal SQLite tables for orders, fills, decision logs, monthly
+decisions and completed runs. Orders use a unique client ID; fills use a unique
+fill ID and an order foreign key. Fills and order updates are committed in one
+transaction. Monthly decisions are also written to the decision log as JSON.
+
+Alpaca fills are reconciled by polling each unfinished order. `alpaca-py`
+0.45.0 has no typed method for individual fill events, so one fill is recorded
+per increase in `filled_qty`, priced so that totals match the broker's
+`filled_avg_price`. Partial fills between two runs are merged into one record.
 
 `BarStore` reads/writes validated daily bars as Parquet:
 
@@ -97,17 +145,20 @@ var/data/raw/daily/SPY.parquet
 var/data/split_dividend_adjusted/daily/SPY.parquet
 ```
 
-An explicit `Adjustment` is required for every read/write. Adjusted data must
-already include split **and** dividend adjustments from a documented source;
-this milestone neither computes nor downloads adjustments. Prices/volume retain
+An explicit `Adjustment` is required for every read/write. Bars come from
+Alpaca's SIP feed: `raw` and `all` (split and dividend) adjustments. Each run
+re-downloads the full history, because a new dividend changes every earlier
+adjusted price, and refuses to write if raw and adjusted sessions differ.
+Alpaca stamps daily bars at midnight New York time, so the UTC date is the
+session date. Prices/volume retain
 decimal values; timestamps are timezone-aware and normalized to UTC.
 Bars must be sorted, unique by UTC session date, and fall on NYSE trading days
 using `pandas-market-calendars` (holidays included). The timestamp's UTC date is
 the session label; intraday/local-close timestamps must be converted by the
 upstream ingestion layer. Writes replace a complete symbol dataset, not append.
 
-`alerts.py` reserves a typed hook; there is no alert transport or silent no-op
-implementation.
+`alerts.py` provides `TelegramAlertHook` (Bot API `sendMessage`, messages cut
+to 4,096 characters) and `LogAlertHook` (used by `--dry-run`).
 
 ## Development
 
@@ -136,7 +187,21 @@ docker run --rm --env-file .env alpaca-research account
 
 The image runs as non-root. To persist SQLite/Parquet across containers, mount a
 directory at `/app/var` writable by UID 10001, or supply a suitably owned named
-volume. Do not bake credentials into the image. Scheduling is deferred.
+volume. Do not bake credentials into the image.
+
+### Scheduling on a VPS
+
+Copy the project and `.env` to the server, build the image, then add a cron
+entry (`crontab -e`). The server clock is assumed to be UTC. 22:30 UTC is after
+the close in both winter (21:00 UTC) and summer (20:00 UTC). The job itself
+skips weekends, holidays and early runs, so a daily schedule is enough:
+
+```cron
+30 22 * * * docker run --rm --env-file /opt/alpaca-research/.env -v /opt/alpaca-research/var:/app/var alpaca-research run-daily >> /opt/alpaca-research/cron.log 2>&1
+```
+
+Create `/opt/alpaca-research/var` owned by UID 10001 first. If the daily
+Telegram summary stops arriving, the job did not run.
 
 ## Verified Alpaca API references
 
@@ -145,6 +210,10 @@ volume. Do not bake credentials into the image. Scheduling is deferred.
 - [Positions](https://alpaca.markets/sdks/python/api_reference/trading/positions.html)
 - [Requests](https://alpaca.markets/sdks/python/api_reference/trading/requests.html)
 - [SDK response models](https://alpaca.markets/sdks/python/api_reference/trading/models.html)
+- [Historical stock bars](https://alpaca.markets/sdks/python/api_reference/data/stock/historical.html)
+- [Market data plans (Basic: SIP history except the latest 15 minutes)](https://docs.alpaca.markets/docs/about-market-data-api)
+- [Orders submitted after 4:00pm ET are queued for the next trading day](https://docs.alpaca.markets/docs/orders-at-alpaca)
+- [Telegram Bot API `sendMessage`](https://core.telegram.org/bots/api#sendmessage)
 - [Pinned client source, including `get_order_by_client_id`](https://github.com/alpacahq/alpaca-py/blob/v0.45.0/alpaca/trading/client.py)
 
 The adapter's calls were checked against the installed `alpaca-py==0.45.0`

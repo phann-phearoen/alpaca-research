@@ -66,3 +66,19 @@ def test_live_credentials_cannot_substitute_for_paper_credentials() -> None:
     )
     with pytest.raises(ValueError, match="PAPER_API_KEY"):
         settings.paper_credentials()
+
+
+def test_traded_symbol_must_be_in_universe() -> None:
+    with pytest.raises(ValidationError, match="TRADED_SYMBOL"):
+        Settings(traded_symbol="AGG")
+
+
+def test_telegram_credentials_required_and_hidden(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(ValueError, match="TELEGRAM_BOT_TOKEN"):
+        Settings().telegram_credentials()
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test-telegram-token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "12345")
+    settings = Settings()
+    assert settings.telegram_credentials() == ("test-telegram-token", "12345")
+    assert "test-telegram-token" not in repr(settings)
+    assert "test-telegram-token" not in settings.model_dump_json()

@@ -22,6 +22,11 @@ def isolated_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Non
         "DATA_PATH",
         "ETF_SYMBOLS",
         "LOG_LEVEL",
+        "TRADED_SYMBOL",
+        "CASH_BUFFER_PCT",
+        "HISTORY_START",
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_CHAT_ID",
     ):
         monkeypatch.delenv(name, raising=False)
 
