@@ -282,4 +282,5 @@ Check `cron.log`, and back up `var/paper/trading.sqlite3`.
 
 The adapter's calls were checked against the installed `alpaca-py==0.45.0`
 signatures and official documentation. See [the roadmap](docs/roadmap.md) for
-later milestones.
+later milestones, and use the [Phase 2 observation log](docs/observation-log.md)
+to record paper-run evidence and review the gate.
