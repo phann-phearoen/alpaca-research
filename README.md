@@ -189,19 +189,83 @@ The image runs as non-root. To persist SQLite/Parquet across containers, mount a
 directory at `/app/var` writable by UID 10001, or supply a suitably owned named
 volume. Do not bake credentials into the image.
 
-### Scheduling on a VPS
+## Deployment (GitHub Actions → VPS)
 
-Copy the project and `.env` to the server, build the image, then add a cron
-entry (`crontab -e`). The server clock is assumed to be UTC. 22:30 UTC is after
-the close in both winter (21:00 UTC) and summer (20:00 UTC). The job itself
-skips weekends, holidays and early runs, so a daily schedule is enough:
+`.github/workflows/deploy.yml` runs on every push to `main`:
 
-```cron
-30 22 * * * docker run --rm --env-file /opt/alpaca-research/.env -v /opt/alpaca-research/var:/app/var alpaca-research run-daily >> /opt/alpaca-research/cron.log 2>&1
+1. **test**: ruff, format check, mypy, pytest.
+2. **build**: builds a `linux/amd64` image and pushes it to
+   `ghcr.io/<owner>/<repo>:sha-<full commit SHA>`.
+3. **deploy**: copies `deploy/deploy.sh` to the VPS over SSH and runs it.
+   The script:
+   - checks the server's configured time zone is `UTC` or `Etc/UTC` (the zone
+     name, not just today's offset: Europe/London is +0000 only in winter),
+     that `.env` exists with mode 600, and that `var/` is owned by UID 10001;
+   - pulls the image using the job's short-lived `GITHUB_TOKEN` (sent over
+     stdin, kept in a throwaway Docker config);
+   - runs the read-only `account` command as a smoke test;
+   - only if that succeeds, tags the image `alpaca-research:current` (the old
+     one becomes `alpaca-research:previous`);
+   - installs the daily cron entry (idempotent) and prunes all but the 3 newest
+     pulled images.
+
+Deploying never places orders: it never runs `run-daily`. The workflow never
+sees `.env`; it lives only on the VPS. Runs are serialized (`concurrency:
+deploy`).
+
+**Rollback:** Actions → deploy → Run workflow, and enter the full 40-character
+SHA of an earlier commit on `main`. Test and build are skipped and that
+commit's existing image is redeployed. With the SHA empty, a manual run
+tests, builds and deploys the head of `main`. Deploys only run from `main`.
+
+### One-time VPS setup
+
+As an admin user on the VPS (Ubuntu 24.04, Docker Engine installed):
+
+```sh
+sudo timedatectl set-timezone UTC
+sudo systemctl restart cron      # cron reads the zone only at startup
+sudo adduser --disabled-password deploy
+sudo usermod -aG docker deploy   # docker group is root-equivalent; use a dedicated user
+sudo install -d -o deploy -g deploy -m 750 /opt/alpaca-research
+sudo install -d -o 10001 -g 10001 -m 750 /opt/alpaca-research/var
 ```
 
-Create `/opt/alpaca-research/var` owned by UID 10001 first. If the daily
-Telegram summary stops arriving, the job did not run.
+Then, as `deploy`, create `/opt/alpaca-research/.env` from `.env.example`
+(paper keys and Telegram credentials; leave `TRADING_MODE=paper`) and run
+`chmod 600 /opt/alpaca-research/.env`. Add the public half of a new,
+deploy-only SSH key to `~deploy/.ssh/authorized_keys`.
+
+### GitHub configuration
+
+In the repository, go to Settings → Environments, create `production`, and
+add these secrets (repository-level secrets also work):
+
+| Secret | Value |
+| --- | --- |
+| `VPS_HOST` | Server IP or hostname |
+| `VPS_USER` | `deploy` |
+| `VPS_PORT` | SSH port (optional, default 22) |
+| `VPS_SSH_KEY` | Private key of the deploy-only key pair |
+| `VPS_KNOWN_HOSTS` | Output of `ssh-keyscan -p <port> <host>`, checked against the server's fingerprint (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the VPS) |
+
+The environment can also require a manual approval before each deploy. If
+the repository is private, the GHCR package stays private. The deploy job's
+token can pull it because the package is linked to the repository that
+pushed it.
+
+### Schedule
+
+The cron entry the script installs (in the `deploy` user's crontab):
+
+```cron
+30 22 * * * docker run --rm --env-file /opt/alpaca-research/.env -v /opt/alpaca-research/var:/app/var alpaca-research:current run-daily >> /opt/alpaca-research/cron.log 2>&1
+```
+
+22:30 UTC is after the close in both winter (21:00 UTC) and summer (20:00 UTC).
+The job itself skips weekends, holidays and early runs, so a daily schedule
+is enough. If the daily Telegram summary stops arriving, the job did not run.
+Check `cron.log`, and back up `var/paper/trading.sqlite3`.
 
 ## Verified Alpaca API references
 
