@@ -11,6 +11,7 @@ from alpaca_research import cli
 from alpaca_research.alerts import LogAlertHook
 from alpaca_research.brokers.base import BrokerError
 from alpaca_research.logging import configure_logging
+from alpaca_research.persistence import Store
 from alpaca_research.run import RunResult
 
 
@@ -169,4 +170,73 @@ def test_run_daily_dry_run_logs_alerts_instead_of_telegram(
 def test_dry_run_flag_only_applies_to_run_daily() -> None:
     with pytest.raises(SystemExit) as error:
         cli.main(["account", "--dry-run"])
+    assert error.value.code == 2
+
+
+def telegram_mock(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test-telegram-token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "12345")
+    hook = Mock()
+    monkeypatch.setattr(cli, "TelegramAlertHook", Mock(return_value=hook))
+    return hook
+
+
+def test_backup_db_writes_copy_without_alert(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    hook = telegram_mock(monkeypatch)
+    database = tmp_path / "var" / "trading.sqlite3"
+    Store(database).close()
+    monkeypatch.setenv("DATABASE_PATH", str(database))
+
+    assert cli.main(["backup-db", "--dest", str(tmp_path / "backups")]) == 0
+
+    backup = Path(json.loads(capsys.readouterr().out)["backup"])
+    assert backup.parent == tmp_path / "backups"
+    assert backup.exists()
+    hook.send.assert_not_called()
+
+
+def test_backup_db_failure_alerts_and_never_creates_database(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    hook = telegram_mock(monkeypatch)
+    database = tmp_path / "missing.sqlite3"
+    monkeypatch.setenv("DATABASE_PATH", str(database))
+
+    assert cli.main(["backup-db", "--dest", str(tmp_path / "backups")]) == 1
+
+    hook.send.assert_called_once_with("Database backup FAILED: OperationalError. Check the logs.")
+    assert not database.exists()
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "Database backup failed" in output.err
+
+
+def test_backup_db_requires_telegram(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["backup-db", "--dest", str(tmp_path / "backups")]) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "backup-db setup failed" in output.err
+
+
+def test_notify_sends_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    hook = telegram_mock(monkeypatch)
+    assert cli.main(["notify", "--message", "Off-site backup FAILED"]) == 0
+    hook.send.assert_called_once_with("Off-site backup FAILED")
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["backup-db"],
+        ["account", "--dest", "backups"],
+        ["backup-db", "--dest", "backups", "--keep", "0"],
+        ["notify"],
+        ["account", "--message", "hello"],
+    ],
+)
+def test_backup_and_notify_arguments_are_validated(argv: list[str]) -> None:
+    with pytest.raises(SystemExit) as error:
+        cli.main(argv)
     assert error.value.code == 2

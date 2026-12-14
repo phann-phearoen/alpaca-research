@@ -196,18 +196,20 @@ volume. Do not bake credentials into the image.
 1. **test**: ruff, format check, mypy, pytest.
 2. **build**: builds a `linux/amd64` image and pushes it to
    `ghcr.io/<owner>/<repo>:sha-<full commit SHA>`.
-3. **deploy**: copies `deploy/deploy.sh` to the VPS over SSH and runs it.
-   The script:
+3. **deploy**: copies `deploy/deploy.sh` (and `deploy/backup.sh`, staged as
+   `backup.sh.new`) to the VPS over SSH and runs `deploy.sh`. The script:
    - checks the server's configured time zone is `UTC` or `Etc/UTC` (the zone
      name, not just today's offset: Europe/London is +0000 only in winter),
-     that `.env` exists with mode 600, and that `var/` is owned by UID 10001;
+     that `.env` exists with mode 600, and that `var/` and `backups/` are
+     owned by UID 10001;
    - pulls the image using the job's short-lived `GITHUB_TOKEN` (sent over
      stdin, kept in a throwaway Docker config);
    - runs the read-only `account` command as a smoke test;
    - only if that succeeds, tags the image `alpaca-research:current` (the old
-     one becomes `alpaca-research:previous`);
-   - installs the daily cron entry (idempotent) and prunes all but the 3 newest
-     pulled images.
+     one becomes `alpaca-research:previous`) and activates `backup.sh`, so
+     the backup script always matches the image it calls;
+   - installs the daily run and backup cron entries (idempotent) and prunes
+     all but the 3 newest pulled images.
 
 Deploying never places orders: it never runs `run-daily`. The workflow never
 sees `.env`; it lives only on the VPS. Runs are serialized (`concurrency:
@@ -217,6 +219,11 @@ deploy`).
 SHA of an earlier commit on `main`. Test and build are skipped and that
 commit's existing image is redeployed. With the SHA empty, a manual run
 tests, builds and deploys the head of `main`. Deploys only run from `main`.
+The deploy scripts always come from the head of `main`, so rolling back to
+an image older than the `backup-db` command makes the nightly backup fail.
+
+If GitHub is unavailable, roll back on the VPS as `deploy`:
+`docker tag alpaca-research:previous alpaca-research:current`.
 
 ### One-time VPS setup
 
@@ -229,12 +236,14 @@ sudo adduser --disabled-password deploy
 sudo usermod -aG docker deploy   # docker group is root-equivalent; use a dedicated user
 sudo install -d -o deploy -g deploy -m 750 /opt/alpaca-research
 sudo install -d -o 10001 -g 10001 -m 750 /opt/alpaca-research/var
+sudo install -d -o 10001 -g 10001 -m 750 /opt/alpaca-research/backups
 ```
 
 Then, as `deploy`, create `/opt/alpaca-research/.env` from `.env.example`
 (paper keys and Telegram credentials; leave `TRADING_MODE=paper`) and run
 `chmod 600 /opt/alpaca-research/.env`. Add the public half of a new,
-deploy-only SSH key to `~deploy/.ssh/authorized_keys`.
+deploy-only SSH key to `~deploy/.ssh/authorized_keys`. Then set up
+[backups](#backups).
 
 ### GitHub configuration
 
@@ -256,16 +265,134 @@ pushed it.
 
 ### Schedule
 
-The cron entry the script installs (in the `deploy` user's crontab):
+The cron entries the script installs (in the `deploy` user's crontab):
 
 ```cron
 30 22 * * * docker run --rm --env-file /opt/alpaca-research/.env -v /opt/alpaca-research/var:/app/var alpaca-research:current run-daily >> /opt/alpaca-research/cron.log 2>&1
+15 23 * * * bash /opt/alpaca-research/backup.sh >> /opt/alpaca-research/backup.log 2>&1
 ```
 
 22:30 UTC is after the close in both winter (21:00 UTC) and summer (20:00 UTC).
 The job itself skips weekends, holidays and early runs, so a daily schedule
 is enough. If the daily Telegram summary stops arriving, the job did not run.
-Check `cron.log`, and back up `var/paper/trading.sqlite3`.
+Check `cron.log`.
+
+## Backups
+
+The SQLite database (`var/paper/trading.sqlite3`) is the only state that
+cannot be rebuilt: market data is re-downloaded on every run, and orders and
+positions also live at Alpaca. Losing it does not cause duplicate orders,
+because the broker adapter looks up this month's fixed client order ID at
+Alpaca before submitting. The run, decision and fill history would still be
+lost.
+
+`deploy/backup.sh` runs every day at 23:15 UTC, after the daily run, in three
+layers:
+
+1. **Local:** `alpaca-research backup-db` makes a consistent copy with
+   SQLite's online backup API into `/opt/alpaca-research/backups/`. The live
+   database is opened read-only, and the copy must pass `PRAGMA
+   integrity_check`. The newest 14 copies are kept. `latest.sqlite3` links to
+   the newest one.
+2. **Off-site:** [restic](https://restic.readthedocs.io/) (`restic/restic:0.20.0`)
+   uploads `latest.sqlite3` to a Cloudflare R2 bucket, encrypted. It keeps 30
+   daily and 12 monthly snapshots and checks 10% of the stored data each night.
+3. **Whole-server:** take a Nube snapshot (Console → Storage → Snapshot)
+   manually before OS upgrades or other risky changes. Nube snapshots are
+   manual and chained: deleting an older one also deletes later ones.
+
+Any failure sends a Telegram alert (`Database backup FAILED` or `Off-site
+backup FAILED`); details are in `/opt/alpaca-research/backup.log`. A missing
+alert proves nothing if cron itself stopped, so check `restic snapshots` in the
+weekly review.
+
+Enable Nube **Auto Top-Up** (Billing → Payment Settings). Nube permanently
+deletes instances that stay stopped for more than 7 days, for example after
+unpaid charges.
+
+### One-time R2 setup
+
+Steps 1–4 need only the restic image, so they can be done before or after
+deploying. Step 5 needs a deploy of this version: the deploy installs
+`backup.sh`, the `backup-db` and `notify` commands, and the backup cron entry.
+A server set up before backups existed must first get the `backups`
+directory (see [One-time VPS setup](#one-time-vps-setup)); until then every
+deploy stops at that check and changes nothing. Deploy outside 22:30–23:30
+UTC so the deploy does not overlap a scheduled job.
+
+1. In Cloudflare, create an R2 bucket (for example `alpaca-research-backup`).
+2. Create an R2 API token with **Object Read & Write**, restricted to that
+   bucket. restic needs delete access to prune, so the token can also delete
+   backups. Keep it only on the VPS.
+3. On the VPS, as `deploy`, create `/opt/alpaca-research/backup.env` from
+   [backup.env.example](deploy/backup.env.example) with mode 600:
+
+   ```sh
+   install -m 600 /dev/null /opt/alpaca-research/backup.env
+   nano /opt/alpaca-research/backup.env
+   ```
+
+   Generate `RESTIC_PASSWORD` with `openssl rand -base64 32` and store it in
+   your password manager. **Without it, the backups cannot be restored.** Keep
+   these variables out of `.env`, so the trading container never holds the R2
+   credentials.
+4. Initialize the repository once:
+
+   ```sh
+   docker run --rm --env-file /opt/alpaca-research/backup.env restic/restic:0.20.0 init
+   ```
+
+5. After the deploy succeeds, confirm `crontab -l` lists both the
+   `run-daily` and the `backup.sh` entries. The database must already exist
+   (`ls -l /opt/alpaca-research/var/paper/trading.sqlite3`); any scheduled
+   `run-daily`, including a skipped one, creates it. Then run the backup once
+   by hand and check the result:
+
+   ```sh
+   bash /opt/alpaca-research/backup.sh
+   docker run --rm --env-file /opt/alpaca-research/backup.env restic/restic:0.20.0 --no-cache snapshots
+   ```
+
+6. Check that failure alerts reach Telegram: temporarily rename `backup.env`,
+   run `bash /opt/alpaca-research/backup.sh`, expect an `Off-site backup
+   FAILED` message, then rename it back.
+
+Until `backup.env` exists, local backups still run, and the off-site step
+alerts every night.
+
+### Restore
+
+Restore into a temporary directory, verify the copy, then swap it in while no
+job is running. As `deploy`:
+
+```sh
+crontab -l > /tmp/crontab.bak && crontab -r      # pause the scheduled jobs
+docker ps                                         # wait until no alpaca-research container runs
+mkdir -p /tmp/restore && chmod 777 /tmp/restore
+
+# From the newest local copy:
+cp /opt/alpaca-research/backups/latest.sqlite3 /tmp/restore/trading.sqlite3
+# Or from R2 (lists snapshots, then restores the newest):
+docker run --rm --env-file /opt/alpaca-research/backup.env restic/restic:0.20.0 --no-cache snapshots
+docker run --rm --user 10001 --env-file /opt/alpaca-research/backup.env -v /tmp/restore:/restore \
+  restic/restic:0.20.0 --no-cache restore latest --target /restore
+mv /tmp/restore/backups/latest.sqlite3 /tmp/restore/trading.sqlite3
+
+# Verify the copy (prints "ok" and the number of recorded runs):
+docker run --rm -v /tmp/restore:/restore --entrypoint python alpaca-research:current -c \
+  "import sqlite3; c = sqlite3.connect('file:/restore/trading.sqlite3?mode=ro', uri=True); print(c.execute('PRAGMA integrity_check').fetchone()[0], c.execute('SELECT count(*) FROM runs').fetchone()[0])"
+# Replace the live database (owned by UID 10001); drop any stale journal first:
+docker run --rm --user 10001 -v /tmp/restore:/restore -v /opt/alpaca-research/var:/app/var \
+  --entrypoint sh alpaca-research:current -c \
+  "mkdir -p /app/var/paper && rm -f /app/var/paper/trading.sqlite3-journal && cp /restore/trading.sqlite3 /app/var/paper/trading.sqlite3"
+
+crontab /tmp/crontab.bak && rm -rf /tmp/restore /tmp/crontab.bak
+docker run --rm --env-file /opt/alpaca-research/.env alpaca-research:current account
+```
+
+The verify step must print `ok` and a plausible run count. The next daily run
+reconciles stored orders with Alpaca. Test this restore once and record it in
+the [observation log](docs/observation-log.md).
 
 ## Verified Alpaca API references
 

@@ -105,10 +105,13 @@ jobs:
           chmod 600 ~/.ssh/deploy_key
           printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 644 ~/.ssh/known_hosts
-      - name: Upload deploy script
+      - name: Upload deploy and backup scripts
         run: |
+          # backup.sh is staged; deploy.sh activates it only after the new image passes the smoke test.
           scp -i ~/.ssh/deploy_key -P "$VPS_PORT" -o StrictHostKeyChecking=yes -o BatchMode=yes \
             deploy/deploy.sh "$VPS_USER@$VPS_HOST:$APP_DIR/deploy.sh"
+          scp -i ~/.ssh/deploy_key -P "$VPS_PORT" -o StrictHostKeyChecking=yes -o BatchMode=yes \
+            deploy/backup.sh "$VPS_USER@$VPS_HOST:$APP_DIR/backup.sh.new"
       - name: Pull, smoke test and activate image
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
