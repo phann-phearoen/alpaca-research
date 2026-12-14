@@ -15,6 +15,9 @@ RUN_UID=10001
 # restic's per-host snapshot grouping and retention.
 RESTIC_HOST="alpaca-research"
 
+source "$APP_DIR/job-lock.sh"
+acquire_job_lock "backup" "Backup skipped: another scheduled job holds the lock." || exit $?
+
 fail() {
     echo "backup: $1" >&2
     docker run --rm --env-file "$APP_DIR/.env" "$IMAGE" notify --message "$1" >/dev/null || true

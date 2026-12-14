@@ -154,7 +154,9 @@ The image runs as UID 10001. Mount a directory writable by that UID at
 Production runs on a VPS, deployed by GitHub Actions on every push to `main`,
 with nightly SQLite backups to Cloudflare R2. Deployment, schedule, backups,
 restore, rollback and server rebuild are in [docs/operations.md](docs/operations.md).
-Record paper-run evidence in the [observation log](docs/observation-log.md).
+Record paper-run evidence in the [observation log](docs/observation-log.md);
+see [work during observation](docs/next-work.md) for reliability fixes and
+Phase 3 research framework tasks that can proceed without changing the live run.
 
 ## Verified Alpaca API references
 

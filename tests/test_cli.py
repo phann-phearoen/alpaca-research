@@ -39,6 +39,20 @@ def test_simulated_cli_prints_explicit_account_and_positions(
     assert event["timestamp"].endswith("Z")
 
 
+def test_smoke_test_opens_configured_database_offline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    database = tmp_path / "trading.sqlite3"
+    Store(database).close()
+    monkeypatch.setenv("DATABASE_PATH", str(database))
+
+    assert cli.main(["smoke-test"]) == 0
+
+    output = capsys.readouterr()
+    assert output.out.strip() == "smoke test passed"
+    assert '"event": "smoke_test_passed"' in output.err
+
+
 def test_missing_credentials_fail_without_success_output(
     capsys: pytest.CaptureFixture[str],
 ) -> None:

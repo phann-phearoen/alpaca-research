@@ -16,6 +16,7 @@ from alpaca_research.config import LiveTradingDisabledError, Settings
 from alpaca_research.logging import configure_logging
 from alpaca_research.persistence import Store
 from alpaca_research.run import run_daily
+from alpaca_research.runtime_check import verify_runtime
 
 
 def create_broker(settings: Settings, store: Store) -> Broker:
@@ -88,7 +89,9 @@ def backup(settings: Settings, *, dest: Path, keep: int) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Paper-only trading commands")
-    parser.add_argument("command", choices=["account", "run-daily", "backup-db", "notify"])
+    parser.add_argument(
+        "command", choices=["account", "run-daily", "backup-db", "notify", "smoke-test"]
+    )
     parser.add_argument("--broker", choices=["alpaca", "simulated"])
     parser.add_argument(
         "--dry-run", action="store_true", help="run-daily: plan orders without submitting"
@@ -114,6 +117,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         settings = Settings(**overrides)
         configure_logging(settings.log_level)
         settings.require_paper()
+        if args.command == "smoke-test":
+            verify_runtime(settings.database_path)
+            print("smoke test passed")
+            log.info("smoke_test_passed")
+            return 0
         if args.command == "run-daily":
             return daily(settings, dry_run=args.dry_run)
         if args.command == "backup-db":
@@ -160,6 +168,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             print(
                 f"{args.command} setup failed. Check mode and Telegram settings.", file=sys.stderr
+            )
+            return 1
+        if args.command == "smoke-test":
+            log.error("smoke_test_failed", error_type=type(err).__name__)
+            print(
+                "Smoke test failed. Check the configured database and market calendar.",
+                file=sys.stderr,
             )
             return 1
         log.error("account_snapshot_failed", error_type=type(err).__name__)
