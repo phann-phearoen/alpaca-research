@@ -36,7 +36,7 @@ if ! docker run --rm --env-file "$APP_DIR/.env" \
     exit 1
 fi
 
-[[ -f "$APP_DIR/backup.env" ]] || fail "Off-site backup FAILED: backup.env is missing on the VPS (see README)."
+[[ -f "$APP_DIR/backup.env" ]] || fail "Off-site backup FAILED: backup.env is missing on the VPS (see docs/operations.md)."
 [[ "$(stat -c %a "$APP_DIR/backup.env")" == "600" ]] || fail "Off-site backup FAILED: backup.env must have mode 600."
 
 restic backup --host "$RESTIC_HOST" --tag sqlite /backups/latest.sqlite3 \

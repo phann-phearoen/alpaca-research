@@ -41,11 +41,11 @@ case "$timezone" in
     UTC | Etc/UTC) ;;
     *) fail "server time zone is '${timezone:-unknown}', must be UTC (sudo timedatectl set-timezone UTC, then restart cron)" ;;
 esac
-[[ -f "$APP_DIR/.env" ]] || fail "$APP_DIR/.env is missing; create it manually (see README)"
+[[ -f "$APP_DIR/.env" ]] || fail "$APP_DIR/.env is missing; create it manually (see docs/operations.md)"
 [[ "$(stat -c %a "$APP_DIR/.env")" == "600" ]] || fail "$APP_DIR/.env must have mode 600"
 [[ -d "$APP_DIR/var" ]] || fail "$APP_DIR/var is missing"
 [[ "$(stat -c %u "$APP_DIR/var")" == "$RUN_UID" ]] || fail "$APP_DIR/var must be owned by UID $RUN_UID"
-[[ -d "$APP_DIR/backups" ]] || fail "$APP_DIR/backups is missing (see README)"
+[[ -d "$APP_DIR/backups" ]] || fail "$APP_DIR/backups is missing (see docs/operations.md)"
 [[ "$(stat -c %u "$APP_DIR/backups")" == "$RUN_UID" ]] || fail "$APP_DIR/backups must be owned by UID $RUN_UID"
 [[ -f "$APP_DIR/backup.sh.new" ]] || fail "$APP_DIR/backup.sh.new is missing; the workflow uploads it"
 
@@ -82,7 +82,7 @@ mv -f "$APP_DIR/backup.sh.new" "$APP_DIR/backup.sh"
 } | crontab -
 
 if [[ ! -f "$APP_DIR/backup.env" ]]; then
-    echo "deploy: WARNING: $APP_DIR/backup.env is missing; nightly off-site backups will fail and alert (see README)" >&2
+    echo "deploy: WARNING: $APP_DIR/backup.env is missing; nightly off-site backups will fail and alert (see docs/operations.md)" >&2
 fi
 
 # `docker images` lists newest first; untag older pulls (current/previous tags keep theirs).
